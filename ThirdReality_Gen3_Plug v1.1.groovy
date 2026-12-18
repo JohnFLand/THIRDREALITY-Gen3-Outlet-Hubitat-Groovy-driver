@@ -44,9 +44,9 @@
  **/
 /**
  * Changelog:
- * v1.14    12/18/26    jshimota    Added setLedBrightness(level) command (0–100) for rule-driven LED changes; always writes, confirmed by readback, and keeps the LED preference in sync so a later preference save does not revert it.
- * v1.13    12/18/26    jshimota    Added setCountdownOff(seconds) and setCountdownOn(seconds) commands for rule-driven countdowns. Commands always write (repeat calls restart the timer), are confirmed by readback, and do not alter preference change detection.
- * v1.12.2  12/18/26    jshimota    Fixed Gen 3 preference writes never being sent (queueGen3PreferenceWrite reassigned its list parameter with += instead of mutating it), which broke LED brightness, countdown, threshold, and Metering Only Mode writes. Countdowns are now change-detected against the last applied value instead of the live device timer, readback tolerates a decrementing timer, and driver reset no longer re-arms countdowns.
+ * v1.14    12/18/26    JohnLand    Added setLedBrightness(level) command (0–100) for rule-driven LED changes; always writes, confirmed by readback, and keeps the LED preference in sync so a later preference save does not revert it.
+ * v1.13    12/18/26    JohnLand    Added setCountdownOff(seconds) and setCountdownOn(seconds) commands for rule-driven countdowns. Commands always write (repeat calls restart the timer), are confirmed by readback, and do not alter preference change detection.
+ * v1.12.2  12/18/26    JohnLand    Fixed Gen 3 preference writes never being sent (queueGen3PreferenceWrite reassigned its list parameter with += instead of mutating it), which broke LED brightness, countdown, threshold, and Metering Only Mode writes. Countdowns are now change-detected against the last applied value instead of the live device timer, readback tolerates a decrementing timer, and driver reset no longer re-arms countdowns.
  * v1.12.1  12/17/26    jshimota    Corrected escaped newline characters in Gen 3 preference readback handlers.
  * v1.11    12/17/26    jshimota    Added configurable Gen 3 power-rise and power-drop thresholds (1–3200 W) with change-detected manufacturer-specific writes and readback; clarified preference descriptions and default behavior.
  * v1.10    12/17/26    jshimota    Recognized FF03 manufacturer-specific Write Attributes acknowledgements separately; successful status 0x00 is debug-only, while failed writes remain warnings.
