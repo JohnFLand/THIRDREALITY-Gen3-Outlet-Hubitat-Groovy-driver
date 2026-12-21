@@ -14,11 +14,18 @@
  * establish their attribute meanings. Supported configuration writes are
  * manufacturer-specific and are verified by read-back where available.
  *
- * Dual Plug note:
- * The current implementation retains the reference driver's single logical
- * outlet model. Independent outlet endpoint mapping and per-outlet metering
- * have not yet been verified and must not be inferred from the model name or
- * the endpoint-01 fingerprint alone.
+ * Dual Plug note (v1.17+):
+ * The 3RDP01072Z exposes each outlet on its own endpoint (01 and 02), each with
+ * its own On/Off, Electrical Measurement and Metering clusters. Each outlet is
+ * represented by a "Generic Component Metering Switch" child device. The parent
+ * switch controls both outlets and reports "on" when either outlet is on; the
+ * parent power/amperage/energy attributes are the sum of both outlets.
+ * Gen 3 proprietary features (countdowns, power thresholds, Metering Only
+ * Mode) are available per outlet (v1.18+). Their attributes are named
+ * "...Outlet1" / "...Outlet2" (v1.19+; the Single Plug uses the "...Outlet1"
+ * names). Outlet 2 preferences are named "...Setting2", and the countdown
+ * commands take an optional outlet.
+ * The LED setting is device-wide.
  *
  * Notes:
  * Custom Health Check Implementation
@@ -44,6 +51,11 @@
  **/
 /**
  * Changelog:
+ * v1.19.1  12/21/26    JohnLand    Removed duplicate child log entries/events: a child event is only sent when the value actually changes, or exactly once per outlet after a refresh (for activity tracking). Dropped the on/off readback after outlet commands, since the plug reports switch changes immediately.
+ * v1.19    12/21/26    JohnLand    Renamed the outlet 1 Gen 3 attributes to match the outlet 2 ones: countdownOffOutlet1, countdownOnOutlet1, powerRiseThresholdOutlet1, powerDropThresholdOutlet1, meteringOnlyModeOutlet1 (also used by the Single Plug). Internal pending/applied keys renamed the same way and migrated on the next preference save; the old current states are removed then. Preference names are unchanged.
+ * v1.18.1  12/21/26    JohnLand    Endpoint 02 addressing now also handles Hubitat's "he raw" form (used for manufacturer-specific FF03 reads/writes: device endpoint is the second endpoint field) and the "zdo bind" lines that configureReporting() adds; these were being dropped for outlet 2 in v1.18.
+ * v1.18    12/21/26    JohnLand    Dual Plug outlet 2 parity: per-outlet countdown OFF/ON, power-rise/drop thresholds and Metering Only Mode. Outlet 2 has its own preferences (shown only for the Dual Plug) and attributes (countdownOffOutlet2, countdownOnOutlet2, powerRiseThresholdOutlet2, powerDropThresholdOutlet2, meteringOnlyModeOutlet2); setCountdownOff/setCountdownOn take an optional outlet (default 1, so existing rules are unaffected). FF03 responses are decoded per endpoint. Commands that cannot be addressed to endpoint 02 are now dropped with a warning instead of being sent to endpoint 01.
+ * v1.17    12/21/26    JohnLand    Dual Plug (3RDP01072Z) independent outlet support: component handlers (componentOn/componentOff/componentRefresh) for the EP01/EP02 child devices, which are adopted by endpoint data, DNI suffix, or "EP01"/"EP02" in the label (created if missing). On/off and metering reports are routed by source endpoint to the matching child; parent switch controls both outlets and shows "on" if either is on; parent power/amperage/energy are totals. Endpoint 02 is bound and configured for reporting, and Power Restore is written to both outlets. Refresh (parent or child) sends one state-change switch event to each child so activity monitors see them as active. Single Plug behavior unchanged.
  * v1.16    12/18/26    JohnLand    Conformed attribute naming to jshimota's Gen 3 Dual Plug driver: ledBrightness renamed to ledBrightnessPercentage (no unit suffix); powerText/energyText/amperageText/voltageText replaced by powerUnit/energyUnit/amperageUnit/voltageUnit/frequencyUnit ("<value> <unit>"); declared the frequency attribute. Obsolete current states are removed on the next preference save.
  * v1.15    12/18/26    JohnLand    Ported from jshimota's Dual Plug v1.5.3–v1.5.4: reporting configuration is sent only when a reporting threshold or device scale value changes (not on every preference save) and electrical + metering setup run as one batch; removed debug-only reporting-configuration reads from refresh(); decode the plug-reported Power Factor (0x0510, signed INT8 %) and prefer it over the calculated value; added Toggle power-restore option; quiet handling of optional Basic attribute 0x0010.
  * v1.14    12/18/26    JohnLand    Added setLedBrightness(level) command (0–100) for rule-driven LED changes; always writes, confirmed by readback, and keeps the LED preference in sync so a later preference save does not revert it.
@@ -63,8 +75,8 @@
  * v1.01    12/15/26    jshimota    Initial Gen 3 release: added 3RSP02064Z and 3RDP01072Z fingerprints; enabled established electrical/metering support for both models; removed Gen 2 fingerprints and model support.
  **/
 
-static String version() { return '1.16' }
-def timeStamp() { return "2026/12/18 5:24 PM" }
+static String version() { return '1.19.1' }
+def timeStamp() { return "2026/12/21 12:55 PM" }
 
 import groovy.transform.Field
 import hubitat.zigbee.zcl.DataType
@@ -92,8 +104,10 @@ metadata {
         command "updateFirmware"
         command "resetDriver"
         command "setLedBrightness", [[name: "level*", type: "NUMBER", description: "Indicator LED brightness, 0–100 (0 = off)."]]
-        command "setCountdownOff", [[name: "seconds*", type: "NUMBER", description: "Turn OFF after this many seconds (0–65535). Only runs while the plug is ON. 0 cancels."]]
-        command "setCountdownOn", [[name: "seconds*", type: "NUMBER", description: "Turn ON after this many seconds (0–65535). Only runs while the plug is OFF. 0 cancels."]]
+        command "setCountdownOff", [[name: "seconds*", type: "NUMBER", description: "Turn OFF after this many seconds (0–65535). Only runs while the outlet is ON. 0 cancels."],
+                                    [name: "outlet", type: "ENUM", constraints: ["1", "2"], description: "Dual Plug only: which outlet (default 1)."]]
+        command "setCountdownOn", [[name: "seconds*", type: "NUMBER", description: "Turn ON after this many seconds (0–65535). Only runs while the outlet is OFF. 0 cancels."],
+                                   [name: "outlet", type: "ENUM", constraints: ["1", "2"], description: "Dual Plug only: which outlet (default 1)."]]
 
         attribute "healthStatus", "enum", ["unknown", "offline", "online"]
         attribute "powerFactor", "number"
@@ -105,11 +119,17 @@ metadata {
         attribute "frequencyUnit", "string"
         attribute "applicationVersion", "number"
         attribute "ledBrightnessPercentage", "number"
-        attribute "countdownOff", "number"
-        attribute "countdownOn", "number"
-        attribute "powerRiseThreshold", "number"
-        attribute "powerDropThreshold", "number"
-        attribute "meteringOnlyMode", "enum", ["off", "on"]
+        // Gen 3 per-outlet features (the Single Plug uses the Outlet1 names)
+        attribute "countdownOffOutlet1", "number"
+        attribute "countdownOnOutlet1", "number"
+        attribute "powerRiseThresholdOutlet1", "number"
+        attribute "powerDropThresholdOutlet1", "number"
+        attribute "meteringOnlyModeOutlet1", "enum", ["off", "on"]
+        attribute "countdownOffOutlet2", "number"
+        attribute "countdownOnOutlet2", "number"
+        attribute "powerRiseThresholdOutlet2", "number"
+        attribute "powerDropThresholdOutlet2", "number"
+        attribute "meteringOnlyModeOutlet2", "enum", ["off", "on"]
 
         fingerprint profileId: "0104", endpointId: "01", inClusters: "0000,0003,0004,0005,0006,0702,0B04,FF03", outClusters: "0006,0019", model: "3RSP02064Z", manufacturer: "Third Reality, Inc", controllerType: "ZGB"
         fingerprint profileId: "0104", endpointId: "01", inClusters: "0000,0003,0004,0005,0006,0702,0B04,FF03", outClusters: "0019", model: "3RDP01072Z", manufacturer: "Third Reality, Inc", controllerType: "ZGB"
@@ -126,13 +146,26 @@ metadata {
         input name: "voltageDelta", type: "number", title: "<b>Voltage Minimum Change (Volts)</b>", description: "<i>Minimum change in measured voltage required before a new value is recorded.</i>", range: "1..100"
 
         input name: "ledBrightnessSetting", type: "number", title: "<b>LED Indicator Brightness (%)</b>", description: "<i>Sets the plug's indicator LED brightness. 0 = off, 100 = full brightness. Values from 0 to 100. The device retains this setting after a power cycle. The setLedBrightness command also updates this value, so rule-driven changes are not undone by a later preference save.</i>", range: "0..100", defaultValue: 2
-        input name: "countdownOffSetting", type: "number", title: "<b>Countdown to Turn OFF (Seconds)</b>", description: "<i>Optional: when the plug is ON, set a countdown after which it turns OFF. Range: 0 to 65,535 seconds. Set to 0 to clear/disable the countdown. Leave blank to make no change. For automations, use the setCountdownOff command instead.</i>", range: "0..65535"
-        input name: "countdownOnSetting", type: "number", title: "<b>Countdown to Turn ON (Seconds)</b>", description: "<i>Optional: when the plug is OFF, set a countdown after which it turns ON. Range: 0 to 65,535 seconds. Set to 0 to clear/disable the countdown. Leave blank to make no change. For automations, use the setCountdownOn command instead.</i>", range: "0..65535"
+        // Outlet 1 keeps the original preference names (and the Single Plug uses
+        // only these). The Dual Plug also gets an identical set for outlet 2.
+        final boolean dualPlug = (device?.getDataValue("model") == "3RDP01072Z")
+        final String o1 = dualPlug ? "Outlet 1 – " : ""
 
-        input name: "powerRiseThresholdSetting", type: "number", title: "<b>Power Rise Threshold (Watts)</b>", description: "<i>Sets how large an increase in power draw must be before the plug sends an immediate power-change report. Lower values detect smaller increases; higher values ignore smaller fluctuations. Useful for detecting when an appliance starts or increases its activity. Range: 1–3,200 W. Default: 3,200 W (effectively disables rise-triggered reports for typical household loads).</i>", range: "1..3200", defaultValue: 3200
-        input name: "powerDropThresholdSetting", type: "number", title: "<b>Power Drop Threshold (Watts)</b>", description: "<i>Sets how large a decrease in power draw must be before the plug sends an immediate power-change report. Lower values detect smaller decreases; higher values ignore smaller fluctuations. Useful for detecting when an appliance finishes a cycle or enters standby. Range: 1–3,200 W. Default: 3,200 W (effectively disables drop-triggered reports for typical household loads).</i>", range: "1..3200", defaultValue: 3200
+        input name: "countdownOffSetting", type: "number", title: "<b>${o1}Countdown to Turn OFF (Seconds)</b>", description: "<i>Optional: when the outlet is ON, set a countdown after which it turns OFF. Range: 0 to 65,535 seconds. Set to 0 to clear/disable the countdown. Leave blank to make no change. For automations, use the setCountdownOff command instead.</i>", range: "0..65535"
+        input name: "countdownOnSetting", type: "number", title: "<b>${o1}Countdown to Turn ON (Seconds)</b>", description: "<i>Optional: when the outlet is OFF, set a countdown after which it turns ON. Range: 0 to 65,535 seconds. Set to 0 to clear/disable the countdown. Leave blank to make no change. For automations, use the setCountdownOn command instead.</i>", range: "0..65535"
 
-        input name: "meteringOnlyModeSetting", type: "bool", title: "<b>Metering Only Mode</b>", description: "<i>When enabled, the plug forces its relay ON and prevents the outlet from being switched OFF, while continuing to report power and energy usage. Use for appliances that must remain powered (for example, a refrigerator, server, or network equipment). Disable this mode to restore normal outlet ON/OFF control. Default: Off.</i>", defaultValue: false
+        input name: "powerRiseThresholdSetting", type: "number", title: "<b>${o1}Power Rise Threshold (Watts)</b>", description: "<i>Sets how large an increase in power draw must be before the plug sends an immediate power-change report. Lower values detect smaller increases; higher values ignore smaller fluctuations. Useful for detecting when an appliance starts or increases its activity. Range: 1–3,200 W. Default: 3,200 W (effectively disables rise-triggered reports for typical household loads).</i>", range: "1..3200", defaultValue: 3200
+        input name: "powerDropThresholdSetting", type: "number", title: "<b>${o1}Power Drop Threshold (Watts)</b>", description: "<i>Sets how large a decrease in power draw must be before the plug sends an immediate power-change report. Lower values detect smaller decreases; higher values ignore smaller fluctuations. Useful for detecting when an appliance finishes a cycle or enters standby. Range: 1–3,200 W. Default: 3,200 W (effectively disables drop-triggered reports for typical household loads).</i>", range: "1..3200", defaultValue: 3200
+
+        input name: "meteringOnlyModeSetting", type: "bool", title: "<b>${o1}Metering Only Mode</b>", description: "<i>When enabled, the plug forces this outlet's relay ON and prevents it from being switched OFF, while continuing to report power and energy usage. Use for appliances that must remain powered (for example, a refrigerator, server, or network equipment). Disable this mode to restore normal ON/OFF control. Default: Off.</i>", defaultValue: false
+
+        if (dualPlug) {
+            input name: "countdownOffSetting2", type: "number", title: "<b>Outlet 2 – Countdown to Turn OFF (Seconds)</b>", description: "<i>Optional: when outlet 2 is ON, set a countdown after which it turns OFF. Range: 0 to 65,535 seconds. Set to 0 to clear/disable the countdown. Leave blank to make no change. For automations, use the setCountdownOff command with outlet 2.</i>", range: "0..65535"
+            input name: "countdownOnSetting2", type: "number", title: "<b>Outlet 2 – Countdown to Turn ON (Seconds)</b>", description: "<i>Optional: when outlet 2 is OFF, set a countdown after which it turns ON. Range: 0 to 65,535 seconds. Set to 0 to clear/disable the countdown. Leave blank to make no change. For automations, use the setCountdownOn command with outlet 2.</i>", range: "0..65535"
+            input name: "powerRiseThresholdSetting2", type: "number", title: "<b>Outlet 2 – Power Rise Threshold (Watts)</b>", description: "<i>Same as the outlet 1 setting, for outlet 2. Range: 1–3,200 W. Default: 3,200 W.</i>", range: "1..3200", defaultValue: 3200
+            input name: "powerDropThresholdSetting2", type: "number", title: "<b>Outlet 2 – Power Drop Threshold (Watts)</b>", description: "<i>Same as the outlet 1 setting, for outlet 2. Range: 1–3,200 W. Default: 3,200 W.</i>", range: "1..3200", defaultValue: 3200
+            input name: "meteringOnlyModeSetting2", type: "bool", title: "<b>Outlet 2 – Metering Only Mode</b>", description: "<i>When enabled, the plug forces outlet 2's relay ON and prevents it from being switched OFF, while continuing to report its power and energy usage. Default: Off.</i>", defaultValue: false
+        }
 
         input name: "logInfoEnable", type: "bool", title: "Logging - Enable Info Logging", description: "Enable to output normal activity to log<br>Default: <b>On</b>", defaultValue: true, required: true
         input name: "logErrorEnable", type: "bool", title: "Logging - Enable Error Logging", description: "Enable to output error activity to log<br>Default: <b>On</b>", defaultValue: true, required: true
@@ -205,9 +238,12 @@ void installed() {
 void updated() {
     // Remove current-state entries for attributes renamed/replaced in v1.16
     // so the device page does not keep showing stale values.
-    ["ledBrightness", "powerText", "energyText", "amperageText", "voltageText"].each { String obsolete ->
+    ["ledBrightness", "powerText", "energyText", "amperageText", "voltageText",
+     // renamed to ...Outlet1 in v1.19
+     "countdownOff", "countdownOn", "powerRiseThreshold", "powerDropThreshold", "meteringOnlyMode"].each { String obsolete ->
         device.deleteCurrentState(obsolete)
     }
+    migrateGen3KeysV119()
     checkAndLogVersionDemarcation()
     logDebug "Preferences updated"
     
@@ -225,6 +261,7 @@ void updated() {
     state.reportingPreferenceSnapshot = reportingPreferences
 
     initialize(false)
+    ensureOutletChildren()
     applyGen3PreferenceSettings()
     // Re-read the device after the preference pass, then reconcile once the
     // current values have had time to populate. This also handles first install.
@@ -241,12 +278,38 @@ void updated() {
     }
 }
 
+/**
+ * v1.19 renamed the internal per-outlet keys from countdownOff / countdownOff2
+ * (etc.) to countdownOffOutlet1 / countdownOffOutlet2. Carry the last applied
+ * countdowns over so a preference save does not re-arm them, and drop any
+ * in-flight pending writes recorded under the old names.
+ */
+private void migrateGen3KeysV119() {
+    if (state.gen3KeysV119 == true) return
+    if (state.gen3LastApplied instanceof Map) {
+        Map renamed = [:]
+        (state.gen3LastApplied as Map).each { k, v ->
+            String key = k.toString()
+            String newKey = key.replaceFirst(/^(countdownOff|countdownOn|powerRise|powerDrop|meteringOnly)2$/, '$1Outlet2')
+            if (newKey == key) newKey = key.replaceFirst(/^(countdownOff|countdownOn|powerRise|powerDrop|meteringOnly)$/, '$1Outlet1')
+            renamed[newKey] = v
+        }
+        state.gen3LastApplied = renamed
+    }
+    state.gen3PreferencePending = [:]
+    state.remove("gen3CountdownSource")
+    state.gen3KeysV119 = true
+}
+
 private Map getReportingPreferenceSnapshot() {
     Map snapshot = [:]
     ["powerDelta", "energyDelta", "amperageDelta", "voltageDelta"].each { String key ->
         // Empty string rather than null so the snapshot round-trips through state unchanged.
         snapshot[key] = settings[key]?.toString() ?: ""
     }
+    // Including the outlet layout forces one reporting pass after the v1.17
+    // upgrade so Dual Plug endpoint 02 gets its reporting configuration.
+    snapshot["outletLayout"] = isDualPlug() ? "dual" : "single"
     return snapshot
 }
 
@@ -259,9 +322,8 @@ private void applyGen3PreferenceSettings() {
     List<String> cmds = []
     Map pending = (state.gen3PreferencePending instanceof Map) ? new LinkedHashMap(state.gen3PreferencePending as Map) : [:]
 
-    // If the current device value is not known yet, read it first. This is
-    // especially important for Metering Only Mode: do not overwrite an
-    // existing device setting merely because the preference has a default.
+    // LED brightness is device-wide (Basic cluster, endpoint 01).
+    // If the current device value is not known yet, read it first.
     Integer led = getPreferenceInteger("ledBrightnessSetting", 0, 100)
     if (led != null) {
         Object current = device.currentValue("ledBrightnessPercentage")
@@ -281,61 +343,7 @@ private void applyGen3PreferenceSettings() {
     // this driver successfully applied instead.
     Map lastApplied = (state.gen3LastApplied instanceof Map) ? (state.gen3LastApplied as Map) : [:]
 
-    Integer countdownOff = getPreferenceInteger("countdownOffSetting", 0, 65535)
-    if (countdownOff != null) {
-        if (lastApplied["countdownOff"]?.toString() != countdownOff.toString()) {
-            queueGen3PreferenceWrite(cmds, pending, "countdownOff", 0xFF03, 0x0001, DataType.UINT16, countdownOff, [mfgCode: 0x1407], DELAY_MS, "countdown OFF")
-        } else {
-            pending.remove("countdownOff")
-        }
-    }
-
-    Integer countdownOn = getPreferenceInteger("countdownOnSetting", 0, 65535)
-    if (countdownOn != null) {
-        if (lastApplied["countdownOn"]?.toString() != countdownOn.toString()) {
-            queueGen3PreferenceWrite(cmds, pending, "countdownOn", 0xFF03, 0x0002, DataType.UINT16, countdownOn, [mfgCode: 0x1407], DELAY_MS, "countdown ON")
-        } else {
-            pending.remove("countdownOn")
-        }
-    }
-
-    Integer rise = getPreferenceInteger("powerRiseThresholdSetting", 1, 3200)
-    if (rise != null) {
-        Object current = device.currentValue("powerRiseThreshold")
-        if (current == null) {
-            cmds += zigbee.readAttribute(0xFF03, [0x0040], [mfgCode: 0x1407], DELAY_MS)
-        } else if (current.toString() != rise.toString()) {
-            queueGen3PreferenceWrite(cmds, pending, "powerRise", 0xFF03, 0x0040, DataType.UINT16, rise, [mfgCode: 0x1407], DELAY_MS, "power-rise threshold")
-        } else {
-            pending.remove("powerRise")
-        }
-    }
-
-    Integer drop = getPreferenceInteger("powerDropThresholdSetting", 1, 3200)
-    if (drop != null) {
-        Object current = device.currentValue("powerDropThreshold")
-        if (current == null) {
-            cmds += zigbee.readAttribute(0xFF03, [0x0041], [mfgCode: 0x1407], DELAY_MS)
-        } else if (current.toString() != drop.toString()) {
-            queueGen3PreferenceWrite(cmds, pending, "powerDrop", 0xFF03, 0x0041, DataType.UINT16, drop, [mfgCode: 0x1407], DELAY_MS, "power-drop threshold")
-        } else {
-            pending.remove("powerDrop")
-        }
-    }
-
-    // Do not force Metering Only Off on first install/update. Read the
-    // existing device value first, then apply only if it differs.
-    if (settings.meteringOnlyModeSetting != null) {
-        String desiredMode = (settings.meteringOnlyModeSetting == true) ? "on" : "off"
-        Object currentMode = device.currentValue("meteringOnlyMode")
-        if (currentMode == null) {
-            cmds += zigbee.readAttribute(0xFF03, [0x0050], [mfgCode: 0x1407], DELAY_MS)
-        } else if (currentMode.toString() != desiredMode) {
-            queueGen3PreferenceWrite(cmds, pending, "meteringOnly", 0xFF03, 0x0050, DataType.UINT8, desiredMode == "on" ? 1 : 0, [mfgCode: 0x1407], DELAY_MS, "Metering Only Mode")
-        } else {
-            pending.remove("meteringOnly")
-        }
-    }
+    gen3Outlets().each { int ep -> applyGen3OutletSettings(ep, cmds, pending, lastApplied) }
 
     state.gen3PreferencePending = pending
     if (cmds) {
@@ -343,6 +351,101 @@ private void applyGen3PreferenceSettings() {
         sendHubCommand(new hubitat.device.HubMultiAction(cmds, hubitat.device.Protocol.ZIGBEE))
     }
     if (pending) runIn(30, "expireGen3PreferenceWrites", [overwrite: true])
+}
+
+private List<Integer> gen3Outlets() {
+    return isDualPlug() ? [1, 2] : [1]
+}
+
+/** Suffix for preference names: "" for outlet 1, "2" for outlet 2. */
+private String gen3Suffix(int ep) {
+    return ep == 1 ? "" : ep.toString()
+}
+
+/** Suffix for attribute names and pending/applied keys: "Outlet1" / "Outlet2". */
+private String gen3AttrSuffix(int ep) {
+    return "Outlet${ep}".toString()
+}
+
+/** Prefix for log labels: "outlet N " on the Dual Plug, empty on the Single Plug. */
+private String gen3OutletLabel(int ep) {
+    return isDualPlug() ? "outlet ${ep} ".toString() : ""
+}
+
+/** Read Gen 3 FF03 attributes on an outlet (single-attribute reads off endpoint 01). */
+private List<String> gen3ReadFF03(int ep, List<Integer> attrs) {
+    if (ep == 1) return zigbee.readAttribute(0xFF03, attrs, [mfgCode: 0x1407], DELAY_MS)
+    List<String> cmds = []
+    attrs.each { int attr -> cmds.addAll(zigbee.readAttribute(0xFF03, attr, [mfgCode: 0x1407], DELAY_MS)) }
+    return toEndpoint(cmds, ep)
+}
+
+private void applyGen3OutletSettings(int ep, List<String> cmds, Map pending, Map lastApplied) {
+    final String s = gen3Suffix(ep)
+    final String a = gen3AttrSuffix(ep)
+    final String o = gen3OutletLabel(ep)
+
+    final String kOff = "countdownOff${a}".toString()
+    Integer countdownOff = getPreferenceInteger("countdownOffSetting${s}".toString(), 0, 65535)
+    if (countdownOff != null) {
+        if (lastApplied[kOff]?.toString() != countdownOff.toString()) {
+            queueGen3PreferenceWrite(cmds, pending, kOff, 0xFF03, 0x0001, DataType.UINT16, countdownOff, [mfgCode: 0x1407], DELAY_MS, "${o}countdown OFF".toString(), ep)
+        } else {
+            pending.remove(kOff)
+        }
+    }
+
+    final String kOn = "countdownOn${a}".toString()
+    Integer countdownOn = getPreferenceInteger("countdownOnSetting${s}".toString(), 0, 65535)
+    if (countdownOn != null) {
+        if (lastApplied[kOn]?.toString() != countdownOn.toString()) {
+            queueGen3PreferenceWrite(cmds, pending, kOn, 0xFF03, 0x0002, DataType.UINT16, countdownOn, [mfgCode: 0x1407], DELAY_MS, "${o}countdown ON".toString(), ep)
+        } else {
+            pending.remove(kOn)
+        }
+    }
+
+    final String kRise = "powerRise${a}".toString()
+    Integer rise = getPreferenceInteger("powerRiseThresholdSetting${s}".toString(), 1, 3200)
+    if (rise != null) {
+        Object current = device.currentValue("powerRiseThreshold${a}".toString())
+        if (current == null) {
+            cmds += gen3ReadFF03(ep, [0x0040])
+        } else if (current.toString() != rise.toString()) {
+            queueGen3PreferenceWrite(cmds, pending, kRise, 0xFF03, 0x0040, DataType.UINT16, rise, [mfgCode: 0x1407], DELAY_MS, "${o}power-rise threshold".toString(), ep)
+        } else {
+            pending.remove(kRise)
+        }
+    }
+
+    final String kDrop = "powerDrop${a}".toString()
+    Integer drop = getPreferenceInteger("powerDropThresholdSetting${s}".toString(), 1, 3200)
+    if (drop != null) {
+        Object current = device.currentValue("powerDropThreshold${a}".toString())
+        if (current == null) {
+            cmds += gen3ReadFF03(ep, [0x0041])
+        } else if (current.toString() != drop.toString()) {
+            queueGen3PreferenceWrite(cmds, pending, kDrop, 0xFF03, 0x0041, DataType.UINT16, drop, [mfgCode: 0x1407], DELAY_MS, "${o}power-drop threshold".toString(), ep)
+        } else {
+            pending.remove(kDrop)
+        }
+    }
+
+    // Do not force Metering Only Off on first install/update. Read the
+    // existing device value first, then apply only if it differs.
+    final String kMeter = "meteringOnly${a}".toString()
+    final Object meterSetting = settings["meteringOnlyModeSetting${s}".toString()]
+    if (meterSetting != null) {
+        String desiredMode = (meterSetting == true) ? "on" : "off"
+        Object currentMode = device.currentValue("meteringOnlyMode${a}".toString())
+        if (currentMode == null) {
+            cmds += gen3ReadFF03(ep, [0x0050])
+        } else if (currentMode.toString() != desiredMode) {
+            queueGen3PreferenceWrite(cmds, pending, kMeter, 0xFF03, 0x0050, DataType.UINT8, desiredMode == "on" ? 1 : 0, [mfgCode: 0x1407], DELAY_MS, "${o}Metering Only Mode".toString(), ep)
+        } else {
+            pending.remove(kMeter)
+        }
+    }
 }
 
 private Integer getPreferenceInteger(String key, int min, int max) {
@@ -360,19 +463,26 @@ private Integer getPreferenceInteger(String key, int min, int max) {
     }
 }
 
-private void queueGen3PreferenceWrite(List<String> cmds, Map pending, String key, int cluster, int attr, Object dataType, int value, Map options, int delayMs, String label) {
+private void queueGen3PreferenceWrite(List<String> cmds, Map pending, String key, int cluster, int attr, Object dataType, int value, Map options, int delayMs, String label, int ep = 1) {
     if (pending[key]?.toString() == value.toString()) return
-    logInfo "Setting Gen 3 ${label} to ${value}..."
-    if (key in ["countdownOff", "countdownOn"]) setGen3CountdownSource(key, "preference")
+    List<String> outletCmds = []
     // NOTE: must mutate the caller's list in place. `cmds += ...` on a method
     // parameter only rebinds the local variable to a new list, so the write
     // commands were silently discarded in v1.08–v1.12.1.
-    cmds.addAll(zigbee.writeAttribute(cluster, attr, dataType, value, options, delayMs))
-    if (cluster == zigbee.BASIC_CLUSTER) {
-        cmds.addAll(zigbee.readAttribute(cluster, attr, options, delayMs))
+    outletCmds.addAll(zigbee.writeAttribute(cluster, attr, dataType, value, options, delayMs))
+    if (cluster == zigbee.BASIC_CLUSTER || ep != 1) {
+        outletCmds.addAll(zigbee.readAttribute(cluster, attr, options, delayMs))
     } else {
-        cmds.addAll(zigbee.readAttribute(cluster, [attr], options, delayMs))
+        outletCmds.addAll(zigbee.readAttribute(cluster, [attr], options, delayMs))
     }
+    if (ep != 1) outletCmds = toEndpoint(outletCmds, ep)
+    if (!outletCmds) {
+        logWarn "Gen 3 ${label} not sent: commands could not be addressed to outlet ${ep}."
+        return
+    }
+    logInfo "Setting Gen 3 ${label} to ${value}..."
+    if (key.startsWith("countdown")) setGen3CountdownSource(key, "preference")
+    cmds.addAll(outletCmds)
     pending[key] = value
 }
 
@@ -382,7 +492,7 @@ private void confirmGen3PreferenceValue(String key, Object actualValue, String l
         Object requested = pending[key]
         pending.remove(key)
         state.gen3PreferencePending = pending
-        if (key in ["countdownOff", "countdownOn"]) {
+        if (key.startsWith("countdown")) {
             confirmGen3CountdownValue(key, requested, actualValue, label)
             return
         }
@@ -416,9 +526,9 @@ private void confirmGen3CountdownValue(String key, Object requested, Object actu
         if (!fromCommand) rememberGen3AppliedValue(key, req)
         logInfo "Gen 3 ${label} accepted by device: requested ${req} s, device reports ${act} s."
     } else if (req > 0 && act == 0) {
-        String needs = (key == "countdownOff") ? "ON" : "OFF"
+        String needs = key.startsWith("countdownOff") ? "ON" : "OFF"
         String retry = fromCommand ? "send the command again" : "save preferences again"
-        logWarn "Gen 3 ${label} of ${req} s was written but the device reports no active countdown. This countdown only runs while the plug is ${needs}; switch it ${needs} and ${retry}."
+        logWarn "Gen 3 ${label} of ${req} s was written but the device reports no active countdown. This countdown only runs while the outlet is ${needs}; switch it ${needs} and ${retry}."
     } else {
         String retry = fromCommand ? "Send the command again to retry." : "It will be eligible for retry on the next preference update."
         logWarn "Gen 3 ${label} readback mismatch: requested ${req}, device reports ${act}. ${retry}"
@@ -456,6 +566,22 @@ List<String> configure() {
 
     cmds += zigbee.configureReporting(zigbee.ON_OFF_CLUSTER, POWER_ON_OFF_ID, DataType.BOOLEAN, 0, 3600, null, [:], DELAY_MS)
 
+    if (isDualPlug()) {
+        ensureOutletChildren()
+        logDebug "Dual Plug: binding endpoint 02 and configuring its On/Off reporting."
+        [zigbee.ON_OFF_CLUSTER, zigbee.ELECTRICAL_MEASUREMENT_CLUSTER, zigbee.METERING_CLUSTER].each { int cluster ->
+            cmds += "zdo bind 0x${device.deviceNetworkId} ${epHex(2)} 0x01 ${String.format('0x%04X', cluster)} {${device.zigbeeId}} {}".toString()
+            cmds += "delay ${DELAY_MS}".toString()
+        }
+        if (settings.powerRestore != null) {
+            cmds += toEndpoint(zigbee.writeAttribute(zigbee.ON_OFF_CLUSTER, POWER_RESTORE_ID, DataType.ENUM8, settings.powerRestore as Integer, [:], DELAY_MS), 2)
+        }
+        cmds += toEndpoint(zigbee.configureReporting(zigbee.ON_OFF_CLUSTER, POWER_ON_OFF_ID, DataType.BOOLEAN, 0, 3600, null, [:], DELAY_MS), 2)
+        // Electrical/metering reporting for both endpoints is (re)sent once the
+        // scaling values have been read back.
+        scheduleCoalescedReportingConfig()
+    }
+
     if (supportsPowerMeter()) {
         logDebug "Requesting electrical and metering multipliers/divisors for dynamic reporting configuration..."
         cmds += zigbee.readAttribute(zigbee.ELECTRICAL_MEASUREMENT_CLUSTER, [
@@ -482,6 +608,11 @@ void deferredReportingConfig() {
     List<String> cmds = []
     cmds.addAll(checkAndConfigureElectricalReporting())
     cmds.addAll(checkAndConfigureMeteringReporting())
+    if (isDualPlug() && cmds) {
+        // Endpoint 02 uses the same scaling and thresholds as endpoint 01.
+        cmds.addAll(toEndpoint(checkAndConfigureElectricalReporting(), 2))
+        cmds.addAll(toEndpoint(checkAndConfigureMeteringReporting(), 2))
+    }
     if (cmds) {
         logDebug "Executing coalesced electrical and metering reporting configuration pass."
         sendHubCommand(new hubitat.device.HubMultiAction(cmds, hubitat.device.Protocol.ZIGBEE))
@@ -591,21 +722,263 @@ private void initialize(Boolean isInstall = false) {
    ========================================================================================= */
 
 List<String> off() {
-    logInfo "Turning off..."
+    logInfo isDualPlug() ? "Turning both outlets off..." : "Turning off..."
     state.isDigital = true
+    if (isDualPlug()) return outletOnOffCmds(1, 0x00) + outletOnOffCmds(2, 0x00)
     return zigbee.off()
 }
 
 List<String> on() {
-    logInfo "Turning on..."
+    logInfo isDualPlug() ? "Turning both outlets on..." : "Turning on..."
     state.isDigital = true
+    if (isDualPlug()) return outletOnOffCmds(1, 0x01) + outletOnOffCmds(2, 0x01)
     return zigbee.on()
 }
 
 List<String> toggle() {
+    if (isDualPlug()) {
+        // Toggling each outlet separately would swap a mixed state; instead
+        // treat the parent as a group: any outlet on -> all off, else all on.
+        return device.currentValue("switch") == "on" ? off() : on()
+    }
     logInfo "Toggling switch..."
     state.isDigital = true
     return zigbee.command(zigbee.ON_OFF_CLUSTER, 0x02, [:], 0)
+}
+
+/* =========================================================================================
+   DUAL PLUG OUTLET (CHILD DEVICE) SUPPORT
+   ========================================================================================= */
+
+private boolean isDualPlug() {
+    return device.getDataValue("model") == "3RDP01072Z"
+}
+
+private String epHex(int ep) {
+    return String.format("0x%02X", ep)
+}
+
+private String outletKey(int ep, String attr) {
+    return "ep${ep}_${attr}".toString()
+}
+
+// Called by the Generic Component Metering Switch children.
+void componentOn(cd) { componentSwitch(cd, 0x01, "on") }
+void componentOff(cd) { componentSwitch(cd, 0x00, "off") }
+
+void componentRefresh(cd) {
+    Integer ep = childEndpoint(cd)
+    if (ep == null) {
+        logWarn "Refresh from ${cd.displayName}: cannot determine its outlet endpoint."
+        return
+    }
+    logDebug "Refreshing outlet ${ep} for ${cd.displayName}..."
+    armChildActivityEvents([ep])
+    sendZigbeeCommands(outletRefreshCmds(ep))
+}
+
+private void componentSwitch(cd, int cmd, String label) {
+    Integer ep = childEndpoint(cd)
+    if (ep == null) {
+        logWarn "${cd.displayName}: cannot determine its outlet endpoint; command ignored."
+        return
+    }
+    logInfo "Turning ${cd.displayName} ${label}..."
+    state.isDigital = true
+    sendZigbeeCommands(outletOnOffCmds(ep, cmd))
+}
+
+private List<String> outletOnOffCmds(int ep, int cmd) {
+    // The plug reports the new On/Off state on its own (configured by
+    // Configure), so no readback is needed; Refresh reads it if ever required.
+    return [
+        "he cmd 0x${device.deviceNetworkId} ${epHex(ep)} 0x0006 ${cmd} {}".toString(),
+        "delay ${DELAY_MS}".toString()
+    ]
+}
+
+private List<String> readAttr(int ep, int cluster, int attr) {
+    return [
+        "he rattr 0x${device.deviceNetworkId} ${epHex(ep)} ${String.format('0x%04X', cluster)} ${String.format('0x%04X', attr)} {}".toString(),
+        "delay ${DELAY_MS}".toString()
+    ]
+}
+
+private List<String> outletRefreshCmds(int ep) {
+    List<String> cmds = []
+    cmds += readAttr(ep, zigbee.ON_OFF_CLUSTER, POWER_ON_OFF_ID)
+    [ACTIVE_POWER_ID, RMS_CURRENT_ID, RMS_VOLTAGE_ID, AC_FREQUENCY_ID, POWER_FACTOR_ID].each { int attr ->
+        cmds += readAttr(ep, zigbee.ELECTRICAL_MEASUREMENT_CLUSTER, attr)
+    }
+    cmds += readAttr(ep, zigbee.METERING_CLUSTER, ATTRIBUTE_READING_INFO_SET)
+    return cmds
+}
+
+/**
+ * Retarget commands produced by the zigbee helper (which address the default
+ * endpoint 01) to another endpoint by rewriting the device-endpoint field:
+ *   he cr|rattr|wattr|cmd <dni> <deviceEp> ...
+ *   zdo bind|unbind       <dni> <deviceEp> <hubEp> ...
+ *   he raw                <dni> <hubEp> <deviceEp> <cluster> {payload}
+ */
+private List<String> toEndpoint(List cmds, int ep) {
+    final String target = epHex(ep)
+    return cmds.collect { Object c ->
+        String cmd = c.toString()
+        def m = (cmd =~ /^((?:he (?:cr|rattr|wattr|cmd)|zdo (?:bind|unbind)) 0x[0-9A-Fa-f]+ )(?:0x)?[0-9A-Fa-f]{1,2}( .*)$/)
+        if (m.matches()) return (m.group(1) + target + m.group(2)).toString()
+        m = (cmd =~ /^(he raw 0x[0-9A-Fa-f]+ (?:0x)?[0-9A-Fa-f]{1,2} )(?:0x)?[0-9A-Fa-f]{1,2}( .*)$/)
+        if (m.matches()) return (m.group(1) + target + m.group(2)).toString()
+        if (cmd.startsWith("delay")) return cmd
+        // Never fall back to the original endpoint: a write meant for outlet 2
+        // must not be applied to outlet 1.
+        logWarn "Could not address Zigbee command to endpoint ${ep}; dropped: ${cmd}"
+        return null
+    }.findAll { it != null }.with { List<String> list ->
+        // Remove leading/trailing/duplicate delays left by dropped commands.
+        List<String> out = []
+        list.each { String c -> if (!(c.startsWith("delay") && (out.isEmpty() || out.last().startsWith("delay")))) out << c }
+        while (out && out.last().startsWith("delay")) out.remove(out.size() - 1)
+        return out
+    }
+}
+
+private void sendZigbeeCommands(List cmds) {
+    if (cmds) sendHubCommand(new hubitat.device.HubMultiAction(cmds.collect { it.toString() }, hubitat.device.Protocol.ZIGBEE))
+}
+
+/** Work out which outlet (1 or 2) a child device represents. */
+private Integer childEndpoint(cd) {
+    if (cd == null) return null
+    String epData = cd.getDataValue("endpointId")
+    if (epData) {
+        try {
+            return Integer.parseInt(epData.replaceFirst(/(?i)^0x/, ""), 16)
+        } catch (Exception e) { /* fall through */ }
+    }
+    Integer ep = null
+    def m = ((cd.deviceNetworkId ?: "") =~ /(?i)(?:-|_|ep)0*([12])$/)
+    if (m.find()) {
+        ep = m.group(1) as Integer
+    } else {
+        m = ("${cd.label ?: ''} ${cd.name ?: ''}" =~ /(?i)\bEP\s*0*([12])\b/)
+        if (m.find()) ep = m.group(1) as Integer
+    }
+    if (ep != null) cd.updateDataValue("endpointId", String.format("%02X", ep))
+    return ep
+}
+
+private getOutletChild(int ep) {
+    return getChildDevices()?.find { childEndpoint(it) == ep }
+}
+
+private void ensureOutletChildren() {
+    if (!isDualPlug()) return
+    [1, 2].each { int ep ->
+        def cd = getOutletChild(ep)
+        if (cd != null) {
+            logDebug "Outlet ${ep} is mapped to child ${cd.displayName}."
+            return
+        }
+        String dni = "${device.deviceNetworkId}-0${ep}".toString()
+        String label = "${device.displayName} EP0${ep}".toString()
+        try {
+            cd = addChildDevice("hubitat", "Generic Component Metering Switch", dni, [name: label, label: label, isComponent: false])
+            cd.updateDataValue("endpointId", String.format("%02X", ep))
+            logInfo "Created child device for outlet ${ep}: ${label}"
+        } catch (Exception e) {
+            logWarn "Could not create a child device for outlet ${ep}: ${e.message}"
+        }
+    }
+}
+
+/**
+ * After a refresh, the next switch report for each refreshed outlet (one
+ * only) is sent to its child as a state change even if unchanged, so the
+ * child records an event and activity monitors see it as active.
+ */
+private void armChildActivityEvents(List<Integer> eps = [1, 2]) {
+    state.remove("childForceUntil") // pre-v1.19.1 window key
+    eps.each { int ep -> state[outletKey(ep, "forceUntil")] = now() + 20000 }
+}
+
+/** True once per armed refresh for this outlet; consumes the request. */
+private boolean takeChildActivityEvent(int ep) {
+    final String key = outletKey(ep, "forceUntil")
+    final Object until = state[key]
+    if (until == null) return false
+    state.remove(key)
+    return now() < (until as Long)
+}
+
+private void sendChildEvent(cd, String name, Object value, String unit, String type, boolean force = false) {
+    // The Generic Component drivers log every event they are handed, even an
+    // unchanged one, and the plug can deliver the same report more than once.
+    // Only pass on real changes, except the one forced event after a refresh.
+    if (!force && sameValue(cd.currentValue(name), value)) return
+    Map evt = [name: name, value: value, descriptionText: "${cd.displayName} ${name} is ${value}${unit ? ' ' + unit : ''}".toString()]
+    if (unit) evt.unit = unit
+    if (type) evt.type = type
+    if (force) evt.isStateChange = true
+    cd.parse([evt])
+}
+
+private static boolean sameValue(Object current, Object value) {
+    if (current == null || value == null) return current == value
+    try {
+        return new BigDecimal(current.toString()).compareTo(new BigDecimal(value.toString())) == 0
+    } catch (Exception e) {
+        return current.toString() == value.toString()
+    }
+}
+
+private void handleOutletSwitch(int ep, String value, String type) {
+    state[outletKey(ep, "switch")] = value
+    def cd = getOutletChild(ep)
+    if (cd != null) {
+        if (cd.currentValue("switch") != value) logInfo "${cd.displayName} is ${value} [${type}]"
+        sendChildEvent(cd, "switch", value, null, type, takeChildActivityEvent(ep))
+    } else {
+        logDebug "No child device for outlet ${ep}; outlet is ${value}."
+    }
+    final String combined = (state[outletKey(1, "switch")] == "on" || state[outletKey(2, "switch")] == "on") ? "on" : "off"
+    updateAttribute("switch", combined, null, type, "info")
+}
+
+private void updateOutletMeasurement(int ep, String attr, BigDecimal value, String unit, BigDecimal minChange) {
+    state[outletKey(ep, attr)] = value
+    def cd = getOutletChild(ep)
+    if (cd != null) {
+        Object prevRaw = cd.currentValue(attr)
+        BigDecimal prev = prevRaw != null ? new BigDecimal(prevRaw.toString()) : null
+        if (isDelta(value, prev, minChange)) sendChildEvent(cd, attr, value, unit, "physical")
+    }
+    updateDualParentTotals(attr, value, unit)
+}
+
+private void updateDualParentTotals(String attr, BigDecimal latest, String unit) {
+    switch (attr) {
+        case "power":
+        case "amperage":
+        case "energy":
+            BigDecimal total = 0G
+            [1, 2].each { int ep ->
+                Object v = state[outletKey(ep, attr)]
+                if (v != null) total += new BigDecimal(v.toString())
+            }
+            total = total.setScale(attr == "energy" ? 3 : 1, RoundingMode.HALF_UP)
+            updateAttribute(attr, total, unit, "physical", "debug")
+            if (attr != "energy") updatePowerFactor()
+            break
+        case "voltage":
+            Object prevRaw = device.currentValue("voltage")
+            BigDecimal prev = prevRaw != null ? new BigDecimal(prevRaw.toString()) : null
+            if (isDelta(latest, prev, getSettingBigDecimal("voltageDelta"))) {
+                updateAttribute("voltage", latest, unit, "physical", "debug")
+                updatePowerFactor()
+            }
+            break
+    }
 }
 
 /**
@@ -655,15 +1028,33 @@ List<String> setLedBrightness(level) {
  * can be called repeatedly from rules. They do not change the preference
  * bookkeeping, so a later preference save will not re-arm the timer.
  */
-List<String> setCountdownOff(seconds) {
-    return sendGen3CountdownCommand("countdownOff", 0x0001, seconds, "countdown OFF")
+List<String> setCountdownOff(seconds, outlet = null) {
+    Integer ep = parseOutletArg(outlet, "setCountdownOff")
+    if (ep == null) return []
+    return sendGen3CountdownCommand("countdownOff${gen3AttrSuffix(ep)}".toString(), 0x0001, seconds, "${gen3OutletLabel(ep)}countdown OFF".toString(), ep)
 }
 
-List<String> setCountdownOn(seconds) {
-    return sendGen3CountdownCommand("countdownOn", 0x0002, seconds, "countdown ON")
+List<String> setCountdownOn(seconds, outlet = null) {
+    Integer ep = parseOutletArg(outlet, "setCountdownOn")
+    if (ep == null) return []
+    return sendGen3CountdownCommand("countdownOn${gen3AttrSuffix(ep)}".toString(), 0x0002, seconds, "${gen3OutletLabel(ep)}countdown ON".toString(), ep)
 }
 
-private List<String> sendGen3CountdownCommand(String key, int attr, Object seconds, String label) {
+/** Outlet argument for commands: blank = outlet 1; outlet 2 only on the Dual Plug. */
+private Integer parseOutletArg(Object outlet, String command) {
+    if (outlet == null || outlet.toString().trim() == "") return 1
+    Integer ep
+    try {
+        ep = new BigDecimal(outlet.toString().trim()).intValue()
+    } catch (Exception e) {
+        ep = null
+    }
+    if (ep == 1 || (ep == 2 && isDualPlug())) return ep
+    logWarn "${command}: invalid outlet '${outlet}'${isDualPlug() ? ' (use 1 or 2)' : ' (this plug has one outlet)'}; ignoring."
+    return null
+}
+
+private List<String> sendGen3CountdownCommand(String key, int attr, Object seconds, String label, int ep = 1) {
     if (seconds == null) {
         logWarn "Gen 3 ${label} command requires a number of seconds."
         return []
@@ -684,6 +1075,19 @@ private List<String> sendGen3CountdownCommand(String key, int attr, Object secon
         return []
     }
 
+    List<String> cmds = []
+    cmds.addAll(zigbee.writeAttribute(0xFF03, attr, DataType.UINT16, value, [mfgCode: 0x1407], DELAY_MS))
+    if (ep == 1) {
+        cmds.addAll(zigbee.readAttribute(0xFF03, [attr], [mfgCode: 0x1407], DELAY_MS))
+    } else {
+        cmds.addAll(zigbee.readAttribute(0xFF03, attr, [mfgCode: 0x1407], DELAY_MS))
+        cmds = toEndpoint(cmds, ep)
+        if (!cmds) {
+            logWarn "Gen 3 ${label} not sent: commands could not be addressed to outlet ${ep}."
+            return []
+        }
+    }
+
     Map pending = (state.gen3PreferencePending instanceof Map) ? new LinkedHashMap(state.gen3PreferencePending as Map) : [:]
     pending[key] = value
     state.gen3PreferencePending = pending
@@ -691,9 +1095,6 @@ private List<String> sendGen3CountdownCommand(String key, int attr, Object secon
     runIn(30, "expireGen3PreferenceWrites", [overwrite: true])
 
     logInfo value == 0 ? "Cancelling Gen 3 ${label}..." : "Starting Gen 3 ${label}: ${value} s..."
-    List<String> cmds = []
-    cmds.addAll(zigbee.writeAttribute(0xFF03, attr, DataType.UINT16, value, [mfgCode: 0x1407], DELAY_MS))
-    cmds.addAll(zigbee.readAttribute(0xFF03, [attr], [mfgCode: 0x1407], DELAY_MS))
     return cmds
 }
 
@@ -827,6 +1228,12 @@ List<String> refresh() {
         ], [:], DELAY_MS)
 
         cmds += zigbee.readAttribute(zigbee.METERING_CLUSTER, ATTRIBUTE_READING_INFO_SET, [:], DELAY_MS)
+
+        if (isDualPlug()) {
+            cmds += outletRefreshCmds(2)
+            cmds += gen3ReadFF03(2, [0x0001, 0x0002, 0x0040, 0x0041, 0x0050])
+            armChildActivityEvents()
+        }
     } else {
         logDebug "Non-power meter model detected: Skipping power and metering cluster reads."
     }
@@ -897,7 +1304,8 @@ void parse(final String description) {
     }
 
     if (descMap.clusterInt == null) return
-    logTrace "Zigbee cluster message: ${clusterLookup(descMap.clusterInt)}${descMap.attrId ? " attr 0x${descMap.attrId} (val ${descMap.value})" : ''}"
+    final int ep = getSourceEndpoint(descMap)
+    logTrace "Zigbee cluster message: ${clusterLookup(descMap.clusterInt)} ep ${ep}${descMap.attrId ? " attr 0x${descMap.attrId} (val ${descMap.value})" : ''}"
 
     switch (descMap.clusterInt as Integer) {
         case zigbee.BASIC_CLUSTER:
@@ -909,20 +1317,20 @@ void parse(final String description) {
                 logTrace "Ignoring Electrical Measurement cluster message for non-power meter device model."
                 break
             }
-            parseElectricalMeasureCluster(descMap)
-            descMap.remove("additionalAttrs")?.each { final Map map -> parseElectricalMeasureCluster(descMap + map) }
+            parseElectricalMeasureCluster(descMap, ep)
+            descMap.remove("additionalAttrs")?.each { final Map map -> parseElectricalMeasureCluster(descMap + map, ep) }
             break
         case zigbee.METERING_CLUSTER:
             if (!supportsPowerMeter()) {
                 logTrace "Ignoring Metering cluster message for non-power meter device model."
                 break
             }
-            parseMeteringCluster(descMap)
-            descMap.remove("additionalAttrs")?.each { final Map map -> parseMeteringCluster(descMap + map) }
+            parseMeteringCluster(descMap, ep)
+            descMap.remove("additionalAttrs")?.each { final Map map -> parseMeteringCluster(descMap + map, ep) }
             break
         case zigbee.ON_OFF_CLUSTER:
-            parseOnOffCluster(descMap)
-            descMap.remove("additionalAttrs")?.each { final Map map -> parseOnOffCluster(descMap + map) }
+            parseOnOffCluster(descMap, ep)
+            descMap.remove("additionalAttrs")?.each { final Map map -> parseOnOffCluster(descMap + map, ep) }
             break
         case 0xFF03:
             // Third Reality returns several FF03 attributes in one Read Attributes
@@ -937,6 +1345,16 @@ void parse(final String description) {
         default:
             logDebug "Unknown cluster message: ${descMap}"
             break
+    }
+}
+
+private int getSourceEndpoint(final Map descMap) {
+    final String ep = (descMap.endpoint ?: descMap.sourceEndpoint)?.toString()
+    if (!ep) return 1
+    try {
+        return Integer.parseInt(ep, 16)
+    } catch (Exception e) {
+        return 1
     }
 }
 
@@ -1016,6 +1434,12 @@ private boolean parseGen3ManufacturerResponse(final String description) {
     // endpoint, cluster, length, then one or more attrId/type/value records.
     // It omits the ZCL command and status bytes in this rendered form.
     if (raw.length() < 16 || raw.substring(6, 10) != "FF03") return false
+    // Proprietary features are tracked per outlet (endpoint 01 / 02).
+    final int ep = isDualPlug() ? hexStrToUnsignedInt(raw.substring(4, 6)) : 1
+    if (!(ep in [1, 2])) {
+        logDebug "Ignoring Gen 3 FF03 response from unexpected endpoint ${raw.substring(4, 6)}."
+        return true
+    }
 
     int pos = 12
     int decoded = 0
@@ -1031,7 +1455,7 @@ private boolean parseGen3ManufacturerResponse(final String description) {
     String firstValue = raw.substring(pos, pos + firstBytes * 2)
     pos += firstBytes * 2
     String firstLittleEndian = (0..<firstBytes).collect { int i -> firstValue.substring(i * 2, i * 2 + 2) }.reverse().join()
-    parseGen3ManufacturerValue(firstAttr, firstType, firstLittleEndian)
+    parseGen3ManufacturerValue(firstAttr, firstType, firstLittleEndian, ep)
     decoded++
 
     // Remaining records retain their ZCL status byte: attrId/status/type/value.
@@ -1055,7 +1479,7 @@ private boolean parseGen3ManufacturerResponse(final String description) {
         String valueHex = raw.substring(pos, pos + chars)
         pos += chars
         String littleEndianValue = (0..<byteCount).collect { int i -> valueHex.substring(i * 2, i * 2 + 2) }.reverse().join()
-        parseGen3ManufacturerValue(attr, dataType, littleEndianValue)
+        parseGen3ManufacturerValue(attr, dataType, littleEndianValue, ep)
         decoded++
     }
     return decoded > 0
@@ -1077,30 +1501,33 @@ private void parseGen3ManufacturerCluster(final Map descMap) {
     parseGen3ManufacturerValue(descMap.attrInt as Integer, descMap.encoding != null ? hexStrToUnsignedInt(descMap.encoding.toString()) : 0, descMap.value.toString())
 }
 
-private void parseGen3ManufacturerValue(final int attr, final int dataType, final String valueHex) {
+private void parseGen3ManufacturerValue(final int attr, final int dataType, final String valueHex, final int ep = 1) {
     if (valueHex == null || valueHex.length() == 0 || valueHex == "FFFF") return
     final long value = hexStrToUnsignedInt(valueHex)
+    final String a = gen3AttrSuffix(ep)
+    final String o = gen3OutletLabel(ep)
+    final String O = o ? o.capitalize() : ""
     switch (attr) {
         case 0x0001: // Countdown to turn OFF, seconds
-            updateAttribute("countdownOff", value, "s", "physical", "debug", "Countdown to OFF")
-            confirmGen3PreferenceValue("countdownOff", value, "countdown OFF")
+            updateAttribute("countdownOff${a}".toString(), value, "s", "physical", "debug", "${O}Countdown to OFF".toString())
+            confirmGen3PreferenceValue("countdownOff${a}".toString(), value, "${o}countdown OFF".toString())
             break
         case 0x0002: // Countdown to turn ON, seconds
-            updateAttribute("countdownOn", value, "s", "physical", "debug", "Countdown to ON")
-            confirmGen3PreferenceValue("countdownOn", value, "countdown ON")
+            updateAttribute("countdownOn${a}".toString(), value, "s", "physical", "debug", "${O}Countdown to ON".toString())
+            confirmGen3PreferenceValue("countdownOn${a}".toString(), value, "${o}countdown ON".toString())
             break
         case 0x0040: // Power-rise threshold, watts
-            updateAttribute("powerRiseThreshold", value, "W", "physical", "debug", "Power Rise Threshold")
-            confirmGen3PreferenceValue("powerRise", value, "power-rise threshold")
+            updateAttribute("powerRiseThreshold${a}".toString(), value, "W", "physical", "debug", "${O}Power Rise Threshold".toString())
+            confirmGen3PreferenceValue("powerRise${a}".toString(), value, "${o}power-rise threshold".toString())
             break
         case 0x0041: // Power-drop threshold, watts
-            updateAttribute("powerDropThreshold", value, "W", "physical", "debug", "Power Drop Threshold")
-            confirmGen3PreferenceValue("powerDrop", value, "power-drop threshold")
+            updateAttribute("powerDropThreshold${a}".toString(), value, "W", "physical", "debug", "${O}Power Drop Threshold".toString())
+            confirmGen3PreferenceValue("powerDrop${a}".toString(), value, "${o}power-drop threshold".toString())
             break
         case 0x0050: // Metering-only mode
             if (value == 0 || value == 1) {
-                updateAttribute("meteringOnlyMode", value == 1 ? "on" : "off", null, "physical", "debug", "Metering Only Mode")
-                confirmGen3PreferenceValue("meteringOnly", value, "Metering Only Mode")
+                updateAttribute("meteringOnlyMode${a}".toString(), value == 1 ? "on" : "off", null, "physical", "debug", "${O}Metering Only Mode".toString())
+                confirmGen3PreferenceValue("meteringOnly${a}".toString(), value, "${o}Metering Only Mode".toString())
             } else {
                 logWarn "Unexpected Gen 3 metering-only mode value: ${valueHex}"
             }
@@ -1115,12 +1542,19 @@ private void parseGen3ManufacturerValue(final int attr, final int dataType, fina
     }
 }
 
-void parseElectricalMeasureCluster(final Map descMap) {
+void parseElectricalMeasureCluster(final Map descMap, final int ep = 1) {
     if (descMap.attrInt == null || descMap.value == null || descMap.value == "FFFF") return
     final long value = hexStrToUnsignedInt(descMap.value)
     boolean valueChanged = false
+    final int attrId = descMap.attrInt as Integer
 
-    switch (descMap.attrInt as Integer) {
+    // Scaling values are taken from endpoint 01 only (both outlets share them).
+    if (isDualPlug() && ep != 1 && attrId in [AC_CURRENT_MULTIPLIER_ID, AC_CURRENT_DIVISOR_ID, AC_POWER_MULTIPLIER_ID,
+                                             AC_POWER_DIVISOR_ID, AC_VOLTAGE_MULTIPLIER_ID, AC_VOLTAGE_DIVISOR_ID]) {
+        return
+    }
+
+    switch (attrId) {
         case AC_CURRENT_MULTIPLIER_ID: valueChanged = updateStateIfChanged("currentMultiplier", value); break
         case AC_CURRENT_DIVISOR_ID:    valueChanged = updateStateIfChanged("currentDivisor", value); break
         case AC_POWER_MULTIPLIER_ID:   valueChanged = updateStateIfChanged("powerMultiplier", value); break
@@ -1129,15 +1563,19 @@ void parseElectricalMeasureCluster(final Map descMap) {
         case AC_VOLTAGE_DIVISOR_ID:    valueChanged = updateStateIfChanged("voltageDivisor", value); break
         case AC_FREQUENCY_ID:
             updateAttribute("frequency", value, "Hz", "physical", "debug")
+            if (isDualPlug()) {
+                def cd = getOutletChild(ep)
+                if (cd != null && cd.currentValue("frequency")?.toString() != value.toString()) sendChildEvent(cd, "frequency", value, "Hz", "physical")
+            }
             break
         case RMS_CURRENT_ID:
-            handleRmsCurrentValue(value)
+            handleRmsCurrentValue(value, ep)
             break
         case ACTIVE_POWER_ID:
-            handleActivePowerValue(value)
+            handleActivePowerValue(value, ep)
             break
         case RMS_VOLTAGE_ID:
-            handleRmsVoltageValue(value)
+            handleRmsVoltageValue(value, ep)
             break
         case POWER_FACTOR_ID:
             // ZCL PowerFactor (0x0510) is a signed INT8 percentage (-100..100).
@@ -1145,6 +1583,13 @@ void parseElectricalMeasureCluster(final Map descMap) {
             // Once the plug reports it, the calculated fallback is no longer used.
             final long signedPowerFactor = value > 127 ? value - 256 : value
             final BigDecimal reportedFactor = (signedPowerFactor / 100G).setScale(2, RoundingMode.HALF_UP)
+            if (isDualPlug()) {
+                // Per-outlet factor goes to the child; the parent's factor is
+                // calculated from the combined power/current.
+                def cd = getOutletChild(ep)
+                if (cd != null && cd.currentValue("powerFactor")?.toString() != reportedFactor.toString()) sendChildEvent(cd, "powerFactor", reportedFactor, null, "physical")
+                break
+            }
             state.reportedPowerFactor = true
             updateAttribute("powerFactor", reportedFactor, null, "physical", "debug", "Power Factor")
             break
@@ -1158,7 +1603,7 @@ void parseElectricalMeasureCluster(final Map descMap) {
     }
 }
 
-void handleRmsCurrentValue(final long value) {
+void handleRmsCurrentValue(final long value, final int ep = 1) {
     final Long multiplier = state.currentMultiplier as Long
     final Long divisor = state.currentDivisor as Long
     
@@ -1168,6 +1613,10 @@ void handleRmsCurrentValue(final long value) {
         result = result.setScale(1, RoundingMode.HALF_UP)
         
         final BigDecimal inputDelta = getSettingBigDecimal("amperageDelta")
+        if (isDualPlug()) {
+            updateOutletMeasurement(ep, "amperage", result, "A", inputDelta)
+            return
+        }
         if (isDelta(result, currentValue, inputDelta)) {
             updateAttribute("amperage", result, "A", "physical", "debug")
             updatePowerFactor() 
@@ -1175,7 +1624,7 @@ void handleRmsCurrentValue(final long value) {
     }
 }
 
-void handleActivePowerValue(final long value) {
+void handleActivePowerValue(final long value, final int ep = 1) {
     final Long multiplier = state.powerMultiplier as Long
     final Long divisor = state.powerDivisor as Long
     
@@ -1185,6 +1634,10 @@ void handleActivePowerValue(final long value) {
         result = result.setScale(1, RoundingMode.HALF_UP)
         
         final BigDecimal inputDelta = getSettingBigDecimal("powerDelta")
+        if (isDualPlug()) {
+            updateOutletMeasurement(ep, "power", result, "W", inputDelta)
+            return
+        }
         if (isDelta(result, currentValue, inputDelta)) {
             updateAttribute("power", result, "W", "physical", "debug")
             updatePowerFactor()
@@ -1192,7 +1645,7 @@ void handleActivePowerValue(final long value) {
     }
 }
 
-void handleRmsVoltageValue(final long value) {
+void handleRmsVoltageValue(final long value, final int ep = 1) {
     final Long multiplier = state.voltageMultiplier as Long
     final Long divisor = state.voltageDivisor as Long
     
@@ -1202,6 +1655,10 @@ void handleRmsVoltageValue(final long value) {
         result = result.setScale(0, RoundingMode.HALF_UP)
         
         final BigDecimal inputDelta = getSettingBigDecimal("voltageDelta")
+        if (isDualPlug()) {
+            updateOutletMeasurement(ep, "voltage", result, "V", inputDelta)
+            return
+        }
         if (isDelta(result, currentValue, inputDelta)) {
             updateAttribute("voltage", result, "V", "physical", "debug")
             updatePowerFactor()
@@ -1246,10 +1703,13 @@ void parseDefaultCommandResponse(final Map descMap) {
     else logTrace "${clusterLookup(descMap.clusterInt)} command 0x${commandId} response:${status}"
 }
 
-void parseMeteringCluster(final Map descMap) {
+void parseMeteringCluster(final Map descMap, final int ep = 1) {
     if (descMap.attrInt == null || descMap.value == null || descMap.value == "FFFF") return
     final long value = hexStrToUnsignedInt(descMap.value)
     boolean valueChanged = false
+
+    // Divisor/unit are taken from endpoint 01 only (both outlets share them).
+    if (isDualPlug() && ep != 1 && (descMap.attrInt as Integer) != ATTRIBUTE_READING_INFO_SET) return
 
     switch (descMap.attrInt as Integer) {
         case ATTRIBUTE_READING_INFO_SET:
@@ -1261,7 +1721,9 @@ void parseMeteringCluster(final Map descMap) {
                 result = result.setScale(3, RoundingMode.HALF_UP)
                 final String unit = state.meteringUnit == 0 ? "kWh" : ""
                 final BigDecimal inputDelta = getEnergyDelta()
-                if (isDelta(result, currentValue, inputDelta)) {
+                if (isDualPlug()) {
+                    updateOutletMeasurement(ep, "energy", result, unit, inputDelta)
+                } else if (isDelta(result, currentValue, inputDelta)) {
                     updateAttribute("energy", result, unit, "physical", "debug")
                 }
             }
@@ -1339,7 +1801,7 @@ void parseWriteAttributeResponse(final Map descMap) {
     else logTrace "Write ${clusterLookup(descMap.clusterInt)} attribute response:${statusName}"
 }
 
-void parseOnOffCluster(final Map descMap) {
+void parseOnOffCluster(final Map descMap, final int ep = 1) {
     if (descMap.attrInt == null) return
     switch (descMap.attrInt as Integer) {
         case POWER_ON_OFF_ID:
@@ -1349,10 +1811,20 @@ void parseOnOffCluster(final Map descMap) {
             }
             
             final Boolean isOn = (descMap.value == "01")
-            updateAttribute("switch", isOn ? "on" : "off", null, type, "info")
+            if (isDualPlug()) {
+                handleOutletSwitch(ep, isOn ? "on" : "off", type)
+            } else {
+                updateAttribute("switch", isOn ? "on" : "off", null, type, "info")
+            }
             break
             
         case POWER_RESTORE_ID:
+            // Both Dual Plug outlets are written with the same setting; sync
+            // the preference from endpoint 01 only.
+            if (ep != 1) {
+                logDebug "Outlet ${ep} power restore mode is 0x${descMap.value}"
+                break
+            }
             final Map<Integer, String> options = PowerRestoreOpts.options as Map<Integer, String>
             final Integer value = hexStrToUnsignedInt(descMap.value)
             final String valStr = value.toString()
@@ -1461,7 +1933,7 @@ private void updateAttribute(final String attribute, final Object value, final S
 
 private void updatePowerFactor() {
     // A native 0x0510 report is authoritative; calculate only until one arrives.
-    if (state.reportedPowerFactor == true) return
+    if (!isDualPlug() && state.reportedPowerFactor == true) return
     final Object rawVoltage = device.currentValue("voltage")
     final Object rawCurrent = device.currentValue("amperage")
     final Object rawPower = device.currentValue("power")
